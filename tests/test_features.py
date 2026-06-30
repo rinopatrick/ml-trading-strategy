@@ -3,6 +3,7 @@ import numpy as np
 import pytest
 
 from src.features.momentum import compute_returns, compute_rsi, compute_macd, compute_roc
+from src.features.mean_reversion import compute_zscore, compute_bollinger_bands, compute_distance_from_ma
 
 
 # ── Helpers ────────────────────────────────────────────────────────
@@ -257,3 +258,157 @@ class TestComputeRoc:
         result = compute_roc(prices, period=5)
 
         assert result.index.equals(dates)
+
+
+# ── compute_zscore ─────────────────────────────────────────────────
+
+
+class TestComputeZscore:
+    def test_length_matches_input(self):
+        prices = _make_prices(60)
+        result = compute_zscore(prices)
+
+        assert len(result) == len(prices)
+        assert result.index.equals(prices.index)
+
+    def test_first_valid_index(self):
+        prices = _make_prices(60)
+        result = compute_zscore(prices, window=20)
+
+        assert pd.isna(result.iloc[18])
+        assert not pd.isna(result.iloc[19])
+
+    def test_known_value(self):
+        prices = pd.Series(
+            [100.0, 102.0, 104.0, 106.0, 108.0],
+            index=pd.date_range("2024-01-01", periods=5),
+        )
+        result = compute_zscore(prices, window=5)
+
+        # Last value = (108 - mean(100..108)) / std(100..108)
+        expected_mean = 104.0
+        expected_std = prices.std()  # pandas default ddof=1
+        expected_z = (108.0 - expected_mean) / expected_std
+        assert result.iloc[-1] == pytest.approx(expected_z)
+
+    def test_flat_prices_zscore_zero(self):
+        dates = pd.bdate_range("2024-01-01", periods=30)
+        prices = pd.Series([100.0] * 30, index=dates)
+        result = compute_zscore(prices, window=10)
+
+        # std=0 for flat prices → division by zero → NaN
+        valid = result.iloc[9:]
+        assert valid.isna().all()
+
+    def test_custom_window(self):
+        prices = _make_prices(60)
+        z10 = compute_zscore(prices, window=10)
+
+        assert pd.isna(z10.iloc[8])
+        assert not pd.isna(z10.iloc[9])
+
+
+# ── compute_bollinger_bands ────────────────────────────────────────
+
+
+class TestComputeBollingerBands:
+    def test_returns_three_columns(self):
+        prices = _make_prices(60)
+        result = compute_bollinger_bands(prices)
+
+        assert list(result.columns) == ["upper", "middle", "lower"]
+
+    def test_length_matches_input(self):
+        prices = _make_prices(60)
+        result = compute_bollinger_bands(prices)
+
+        assert len(result) == len(prices)
+        assert result.index.equals(prices.index)
+
+    def test_middle_equals_rolling_mean(self):
+        prices = _make_prices(60)
+        result = compute_bollinger_bands(prices, window=20)
+
+        expected_middle = prices.rolling(window=20).mean()
+        pd.testing.assert_series_equal(
+            result["middle"], expected_middle, check_names=False
+        )
+
+    def test_bands_two_std_from_middle(self):
+        prices = _make_prices(60)
+        result = compute_bollinger_bands(prices, window=20)
+
+        std = prices.rolling(window=20).std()
+        pd.testing.assert_series_equal(
+            result["upper"], result["middle"] + 2 * std, check_names=False
+        )
+        pd.testing.assert_series_equal(
+            result["lower"], result["middle"] - 2 * std, check_names=False
+        )
+
+    def test_upper_above_middle_above_lower(self):
+        prices = _make_prices(60)
+        result = compute_bollinger_bands(prices, window=20)
+
+        valid = result.dropna()
+        assert (valid["upper"] > valid["middle"]).all()
+        assert (valid["middle"] > valid["lower"]).all()
+
+    def test_first_valid_index(self):
+        prices = _make_prices(60)
+        result = compute_bollinger_bands(prices, window=20)
+
+        assert pd.isna(result["middle"].iloc[18])
+        assert not pd.isna(result["middle"].iloc[19])
+
+
+# ── compute_distance_from_ma ──────────────────────────────────────
+
+
+class TestComputeDistanceFromMa:
+    def test_length_matches_input(self):
+        prices = _make_prices(60)
+        result = compute_distance_from_ma(prices)
+
+        assert len(result) == len(prices)
+        assert result.index.equals(prices.index)
+
+    def test_first_valid_index(self):
+        prices = _make_prices(60)
+        result = compute_distance_from_ma(prices, window=50)
+
+        assert pd.isna(result.iloc[48])
+        assert not pd.isna(result.iloc[49])
+
+    def test_known_value(self):
+        prices = pd.Series(
+            [100.0, 110.0, 120.0, 130.0, 140.0],
+            index=pd.date_range("2024-01-01", periods=5),
+        )
+        result = compute_distance_from_ma(prices, window=5)
+
+        # MA of all 5 = 120, distance of 140 = (140-120)/120*100
+        assert result.iloc[-1] == pytest.approx((140.0 - 120.0) / 120.0 * 100.0)
+
+    def test_at_ma_gives_zero(self):
+        dates = pd.bdate_range("2024-01-01", periods=30)
+        prices = pd.Series([100.0] * 30, index=dates)
+        result = compute_distance_from_ma(prices, window=10)
+
+        valid = result.iloc[9:]
+        assert np.allclose(valid, 0.0, atol=1e-12)
+
+    def test_custom_window(self):
+        prices = _make_prices(60)
+        result = compute_distance_from_ma(prices, window=10)
+
+        assert pd.isna(result.iloc[8])
+        assert not pd.isna(result.iloc[9])
+
+    def test_uptrend_positive_distance(self):
+        prices = _make_trending_prices("up", 60)
+        result = compute_distance_from_ma(prices, window=20)
+
+        # In a linear uptrend, recent price > MA → positive distance
+        valid = result.dropna()
+        assert valid.iloc[-1] > 0
