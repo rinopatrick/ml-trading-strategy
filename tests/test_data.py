@@ -1,8 +1,11 @@
 from unittest.mock import MagicMock, patch
 
 import pandas as pd
+import pytest
 
 from src.data.stock_data import fetch_ohlcv, fetch_fundamentals
+from src.data.crypto_data import fetch_ohlcv as crypto_fetch_ohlcv
+from src.data.crypto_data import fetch_onchain_metrics
 
 
 def _make_history_df():
@@ -151,3 +154,98 @@ class TestFetchFundamentals:
 
         assert len(result) == 2
         assert set(result["symbol"]) == {"AAPL", "MSFT"}
+
+
+# ── Crypto data tests ──────────────────────────────────────────────
+
+
+def _make_ohlcv_raw():
+    """Sample ccxt fetch_ohlcv return value."""
+    return [
+        [1704067200000, 42000.0, 42500.0, 41800.0, 42300.0, 1500.0],
+        [1704153600000, 42300.0, 43000.0, 42100.0, 42800.0, 1800.0],
+        [1704240000000, 42800.0, 43200.0, 42500.0, 43000.0, 1600.0],
+    ]
+
+
+class TestCryptoFetchOhlcv:
+    @patch("src.data.crypto_data.ccxt.binance")
+    def test_returns_correct_structure(self, mock_exchange_cls):
+        mock_exchange = MagicMock()
+        mock_exchange.fetch_ohlcv.return_value = _make_ohlcv_raw()
+        mock_exchange_cls.return_value = mock_exchange
+
+        result = crypto_fetch_ohlcv("binance", ["BTC/USDT"])
+
+        expected_cols = ["date", "pair", "open", "high", "low", "close", "volume"]
+        assert list(result.columns) == expected_cols
+        assert len(result) == 3
+        assert (result["pair"] == "BTC/USDT").all()
+        assert result["date"].dt.tz is None
+
+    @patch("src.data.crypto_data.ccxt.binance")
+    def test_handles_multiple_pairs(self, mock_exchange_cls):
+        mock_exchange = MagicMock()
+        mock_exchange.fetch_ohlcv.return_value = _make_ohlcv_raw()
+        mock_exchange_cls.return_value = mock_exchange
+
+        result = crypto_fetch_ohlcv("binance", ["BTC/USDT", "ETH/USDT"])
+
+        assert len(result) == 6
+        assert set(result["pair"].unique()) == {"BTC/USDT", "ETH/USDT"}
+
+    def test_raises_on_unknown_exchange(self):
+        with pytest.raises(ValueError, match="Unknown exchange"):
+            crypto_fetch_ohlcv("not_a_real_exchange", ["BTC/USDT"])
+
+    @patch("src.data.crypto_data.ccxt.binance")
+    def test_skips_invalid_pair(self, mock_exchange_cls):
+        import ccxt as _ccxt
+
+        mock_exchange = MagicMock()
+
+        def side_effect(pair, **kw):
+            if pair == "INVALID/USDT":
+                raise _ccxt.BadSymbol(pair)
+            return _make_ohlcv_raw()
+
+        mock_exchange.fetch_ohlcv.side_effect = side_effect
+        mock_exchange_cls.return_value = mock_exchange
+
+        result = crypto_fetch_ohlcv("binance", ["BTC/USDT", "INVALID/USDT"])
+
+        assert len(result) == 3
+        assert (result["pair"] == "BTC/USDT").all()
+
+    @patch("src.data.crypto_data.ccxt.binance")
+    def test_empty_when_all_pairs_fail(self, mock_exchange_cls):
+        import ccxt as _ccxt
+
+        mock_exchange = MagicMock()
+        mock_exchange.fetch_ohlcv.side_effect = _ccxt.BadSymbol("X")
+        mock_exchange_cls.return_value = mock_exchange
+
+        result = crypto_fetch_ohlcv("binance", ["FAKE/USDT"])
+
+        assert result.empty
+        assert list(result.columns) == ["date", "pair", "open", "high", "low", "close", "volume"]
+
+
+class TestFetchOnchainMetrics:
+    def test_returns_valid_data(self):
+        result = fetch_onchain_metrics("BTC/USDT")
+
+        assert isinstance(result, dict)
+        assert result["pair"] == "BTC/USDT"
+        assert result["asset"] == "BTC"
+
+    def test_expected_keys(self):
+        result = fetch_onchain_metrics("ETH/BTC")
+
+        expected = {"pair", "asset", "active_addresses", "tx_volume_usd", "nvt_ratio"}
+        assert set(result.keys()) == expected
+
+    def test_asset_extraction_no_slash(self):
+        result = fetch_onchain_metrics("SOL")
+
+        assert result["asset"] == "SOL"
