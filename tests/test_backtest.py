@@ -2,6 +2,12 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from src.backtest.costs import (
+    calculate_commission,
+    calculate_market_impact,
+    calculate_slippage,
+    calculate_total_costs,
+)
 from src.backtest.engine import BacktestEngine, Fill, Order, PortfolioState
 from src.strategy.momentum import MomentumStrategy
 
@@ -527,3 +533,122 @@ class TestIntegrationWithMomentumStrategy:
         # First bar: strategy generates signal, trades happen, value should be close
         first_value = result["equity_curve"][0].total_value
         assert first_value == pytest.approx(100_000, rel=0.05)
+
+
+# ── Transaction Cost Model ─────────────────────────────────────────
+
+
+class TestCalculateCommission:
+    def test_stock_commission(self):
+        assert calculate_commission(10_000, "stock") == pytest.approx(10.0)
+
+    def test_crypto_commission(self):
+        assert calculate_commission(10_000, "crypto") == pytest.approx(10.0)
+
+    def test_zero_trade_value(self):
+        assert calculate_commission(0, "stock") == pytest.approx(0.0)
+
+    def test_negative_trade_value_raises(self):
+        with pytest.raises(ValueError, match="trade_value must be >= 0"):
+            calculate_commission(-100, "stock")
+
+    def test_unknown_asset_type_raises(self):
+        with pytest.raises(ValueError, match="Unknown asset_type"):
+            calculate_commission(100, "bond")
+
+
+class TestCalculateSlippage:
+    def test_stock_slippage_low_participation(self):
+        # participation = 1000/1_000_000 = 0.001
+        result = calculate_slippage(1_000, 1_000_000, "stock")
+        expected = 1_000 * 0.0005 * (1 + 0.001)
+        assert result == pytest.approx(expected)
+
+    def test_crypto_slippage_higher_than_stock(self):
+        stock = calculate_slippage(1_000, 1_000_000, "stock")
+        crypto = calculate_slippage(1_000, 1_000_000, "crypto")
+        assert crypto > stock
+
+    def test_slippage_increases_with_participation(self):
+        low = calculate_slippage(1_000, 1_000_000, "stock")
+        high = calculate_slippage(100_000, 1_000_000, "stock")
+        assert high > low
+
+    def test_zero_trade_value(self):
+        assert calculate_slippage(0, 1_000_000, "stock") == pytest.approx(0.0)
+
+    def test_negative_trade_value_raises(self):
+        with pytest.raises(ValueError, match="trade_value must be >= 0"):
+            calculate_slippage(-100, 1_000_000, "stock")
+
+    def test_zero_volume_raises(self):
+        with pytest.raises(ValueError, match="volume must be > 0"):
+            calculate_slippage(100, 0, "stock")
+
+    def test_unknown_asset_type_raises(self):
+        with pytest.raises(ValueError, match="Unknown asset_type"):
+            calculate_slippage(100, 1_000_000, "etf")
+
+
+class TestCalculateMarketImpact:
+    def test_zero_trade_value(self):
+        assert calculate_market_impact(0, 1_000_000, 0.2) == pytest.approx(0.0)
+
+    def test_zero_volatility(self):
+        assert calculate_market_impact(10_000, 1_000_000, 0.0) == pytest.approx(0.0)
+
+    def test_increases_with_trade_size(self):
+        small = calculate_market_impact(1_000, 1_000_000, 0.2)
+        large = calculate_market_impact(100_000, 1_000_000, 0.2)
+        assert large > small
+
+    def test_increases_with_volatility(self):
+        low_vol = calculate_market_impact(10_000, 1_000_000, 0.1)
+        high_vol = calculate_market_impact(10_000, 1_000_000, 0.4)
+        assert high_vol > low_vol
+
+    def test_decreases_with_volume(self):
+        low_vol = calculate_market_impact(10_000, 100_000, 0.2)
+        high_vol = calculate_market_impact(10_000, 10_000_000, 0.2)
+        assert low_vol > high_vol
+
+    def test_negative_trade_value_raises(self):
+        with pytest.raises(ValueError, match="trade_value must be >= 0"):
+            calculate_market_impact(-100, 1_000_000, 0.2)
+
+    def test_zero_volume_raises(self):
+        with pytest.raises(ValueError, match="volume must be > 0"):
+            calculate_market_impact(100, 0, 0.2)
+
+    def test_negative_volatility_raises(self):
+        with pytest.raises(ValueError, match="volatility must be >= 0"):
+            calculate_market_impact(100, 1_000_000, -0.1)
+
+
+class TestCalculateTotalCosts:
+    def test_sums_all_components(self):
+        trade_value = 50_000
+        volume = 1_000_000
+        asset_type = "stock"
+        volatility = 0.25
+
+        total = calculate_total_costs(trade_value, volume, asset_type, volatility)
+        expected = (
+            calculate_commission(trade_value, asset_type)
+            + calculate_slippage(trade_value, volume, asset_type)
+            + calculate_market_impact(trade_value, volume, volatility)
+        )
+        assert total == pytest.approx(expected)
+
+    def test_crypto_costs_higher_than_stock(self):
+        stock = calculate_total_costs(50_000, 1_000_000, "stock", 0.25)
+        crypto = calculate_total_costs(50_000, 1_000_000, "crypto", 0.25)
+        assert crypto > stock
+
+    def test_costs_are_positive(self):
+        result = calculate_total_costs(10_000, 500_000, "stock", 0.3)
+        assert result > 0
+
+    def test_zero_trade_value_gives_zero(self):
+        result = calculate_total_costs(0, 1_000_000, "stock", 0.2)
+        assert result == pytest.approx(0.0)
