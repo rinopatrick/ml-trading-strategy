@@ -1,11 +1,13 @@
 import numpy as np
 import pandas as pd
 import pytest
+import torch
 from sklearn.linear_model import LinearRegression, LogisticRegression
 
 from src.models.walk_forward import create_walk_forward_splits, walk_forward_validate
 from src.models.xgboost_model import XGBoostModel
 from src.models.lightgbm_model import LightGBMModel
+from src.models.neural_net import NeuralNetModel
 
 
 # ── Helpers ────────────────────────────────────────────────────────
@@ -403,3 +405,66 @@ class TestLightGBMModel:
         model = LightGBMModel(params={"subsample": 0.5})
         assert model.model.subsample == 0.5
         assert model.model.n_estimators == 100
+
+
+# ── NeuralNetModel ───────────────────────────────────────────────
+
+
+class TestNeuralNetModel:
+    def test_init_default_hidden_dims(self):
+        model = NeuralNetModel(input_dim=3)
+        layer_dims = [
+            m.out_features for m in model.model.net if isinstance(m, torch.nn.Linear)
+        ]
+        assert layer_dims == [64, 32, 1]
+
+    def test_init_custom_hidden_dims(self):
+        model = NeuralNetModel(input_dim=3, hidden_dims=[16, 8])
+        layer_dims = [
+            m.out_features for m in model.model.net if isinstance(m, torch.nn.Linear)
+        ]
+        assert layer_dims == [16, 8, 1]
+
+    def test_train_predict(self):
+        X, y = _make_classification_data(200)
+        model = NeuralNetModel(input_dim=X.shape[1])
+        model.train(X, y, epochs=5)
+        preds = model.predict(X)
+
+        assert isinstance(preds, pd.Series)
+        assert len(preds) == len(y)
+        assert preds.index.equals(y.index)
+
+    def test_predict_returns_series_with_correct_index(self):
+        X, y = _make_classification_data(200)
+        model = NeuralNetModel(input_dim=X.shape[1])
+        model.train(X, y, epochs=5)
+
+        X_test = X.iloc[:50]
+        preds = model.predict(X_test)
+
+        assert isinstance(preds, pd.Series)
+        assert len(preds) == 50
+        assert preds.index.equals(X_test.index)
+
+    def test_predictions_in_0_1_range(self):
+        X, y = _make_classification_data(200)
+        model = NeuralNetModel(input_dim=X.shape[1])
+        model.train(X, y, epochs=5)
+        preds = model.predict(X)
+
+        assert (preds >= 0).all() and (preds <= 1).all()
+
+    def test_train_improves_loss(self):
+        X, y = _make_classification_data(200)
+        model = NeuralNetModel(input_dim=X.shape[1])
+
+        model.train(X, y, epochs=1)
+        preds_before = model.predict(X)
+        loss_before = ((preds_before - y) ** 2).mean()
+
+        model.train(X, y, epochs=50)
+        preds_after = model.predict(X)
+        loss_after = ((preds_after - y) ** 2).mean()
+
+        assert loss_after < loss_before

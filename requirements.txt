@@ -12,3 +12,4 @@ vaderSentiment>=3.3.2
 matplotlib>=3.7.0
 pytest>=7.3.0
 arch>=6.0.0
+torch>=2.0.0
