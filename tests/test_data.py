@@ -1,3 +1,5 @@
+import os
+import sqlite3
 from unittest.mock import MagicMock, patch
 
 import pandas as pd
@@ -6,6 +8,7 @@ import pytest
 from src.data.stock_data import fetch_ohlcv, fetch_fundamentals
 from src.data.crypto_data import fetch_ohlcv as crypto_fetch_ohlcv
 from src.data.crypto_data import fetch_onchain_metrics
+from src.data.database import init_db, save_ohlcv, load_ohlcv, save_features, save_backtest_results
 from src.data.sentiment import (
     compute_sentiment_score,
     fetch_twitter_sentiment,
@@ -324,3 +327,186 @@ class TestFetchRedditSentiment:
         result = fetch_reddit_sentiment("SOL")
 
         assert (result["post_count"] > 0).all()
+
+
+# ── Database layer tests ────────────────────────────────────────────
+
+
+@pytest.fixture(autouse=True)
+def _isolated_db(tmp_path):
+    """Give every test its own trading_data.db in a temp directory."""
+    db_path = str(tmp_path / "trading_data.db")
+    init_db(db_path)
+    yield db_path
+
+
+def _make_ohlcv_df():
+    """Return a small OHLCV DataFrame for database tests."""
+    return pd.DataFrame(
+        {
+            "symbol": ["AAPL", "AAPL", "AAPL"],
+            "date": pd.to_datetime(["2024-01-02", "2024-01-03", "2024-01-04"]),
+            "open": [150.0, 151.0, 152.0],
+            "high": [155.0, 156.0, 157.0],
+            "low": [149.0, 150.0, 151.0],
+            "close": [153.0, 154.0, 155.0],
+            "volume": [1_000_000, 1_100_000, 1_200_000],
+        }
+    )
+
+
+class TestInitDb:
+    def test_creates_tables(self, _isolated_db):
+        init_db(_isolated_db)
+        conn = sqlite3.connect(_isolated_db)
+        tables = {row[0] for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        ).fetchall()}
+        conn.close()
+        assert {"ohlcv", "features", "backtest_results"}.issubset(tables)
+
+    def test_idempotent(self, _isolated_db):
+        init_db(_isolated_db)
+        init_db(_isolated_db)
+        conn = sqlite3.connect(_isolated_db)
+        count = conn.execute(
+            "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='ohlcv'"
+        ).fetchone()[0]
+        conn.close()
+        assert count == 1
+
+
+class TestSaveAndLoadOhlcv:
+    def test_round_trip(self, _isolated_db):
+        init_db(_isolated_db)
+        df = _make_ohlcv_df()
+        save_ohlcv(df, asset_type="stock")
+
+        loaded = load_ohlcv("AAPL", "2024-01-02", "2024-01-04")
+        assert len(loaded) == 3
+        assert set(loaded.columns) == {
+            "symbol", "date", "open", "high", "low", "close", "volume", "asset_type"
+        }
+        assert (loaded["symbol"] == "AAPL").all()
+        assert loaded["asset_type"].unique().tolist() == ["stock"]
+
+    def test_date_filter(self, _isolated_db):
+        init_db(_isolated_db)
+        save_ohlcv(_make_ohlcv_df(), asset_type="stock")
+
+        loaded = load_ohlcv("AAPL", "2024-01-03", "2024-01-03")
+        assert len(loaded) == 1
+        assert loaded.iloc[0]["date"] == pd.Timestamp("2024-01-03")
+
+    def test_empty_input(self, _isolated_db):
+        init_db(_isolated_db)
+        save_ohlcv(pd.DataFrame(columns=["symbol", "date", "open", "high", "low", "close", "volume"]), asset_type="stock")
+        loaded = load_ohlcv("AAPL", "2024-01-01", "2024-01-31")
+        assert loaded.empty
+
+    def test_no_match_returns_empty(self, _isolated_db):
+        init_db(_isolated_db)
+        save_ohlcv(_make_ohlcv_df(), asset_type="stock")
+        loaded = load_ohlcv("MSFT", "2024-01-01", "2024-01-31")
+        assert loaded.empty
+
+    def test_upsert_replaces_duplicate(self, _isolated_db):
+        init_db(_isolated_db)
+        df = _make_ohlcv_df()
+        save_ohlcv(df, asset_type="stock")
+        # Save again with different close price
+        df2 = df.copy()
+        df2.loc[0, "close"] = 999.0
+        save_ohlcv(df2, asset_type="stock")
+
+        loaded = load_ohlcv("AAPL", "2024-01-02", "2024-01-02")
+        assert len(loaded) == 1
+        assert loaded.iloc[0]["close"] == 999.0
+
+
+class TestSaveFeatures:
+    def test_saves_and_retrieves(self, _isolated_db):
+        init_db(_isolated_db)
+        features = pd.DataFrame(
+            {"sma_20": [100.1, 100.5], "rsi_14": [65.0, 70.2]},
+            index=pd.to_datetime(["2024-01-02", "2024-01-03"]),
+        )
+        save_features(features, symbol="AAPL")
+
+        conn = sqlite3.connect(_isolated_db)
+        rows = conn.execute("SELECT * FROM features WHERE symbol = 'AAPL'").fetchall()
+        conn.close()
+        assert len(rows) == 4  # 2 dates * 2 features
+
+    def test_empty_input(self, _isolated_db):
+        init_db(_isolated_db)
+        save_features(pd.DataFrame(), symbol="AAPL")
+
+        conn = sqlite3.connect(_isolated_db)
+        count = conn.execute("SELECT count(*) FROM features").fetchone()[0]
+        conn.close()
+        assert count == 0
+
+    def test_upsert_replaces(self, _isolated_db):
+        init_db(_isolated_db)
+        features = pd.DataFrame(
+            {"sma_20": [100.1]}, index=pd.to_datetime(["2024-01-02"])
+        )
+        save_features(features, symbol="AAPL")
+        features2 = pd.DataFrame(
+            {"sma_20": [999.0]}, index=pd.to_datetime(["2024-01-02"])
+        )
+        save_features(features2, symbol="AAPL")
+
+        conn = sqlite3.connect(_isolated_db)
+        rows = conn.execute(
+            "SELECT value FROM features WHERE symbol='AAPL' AND feature_name='sma_20'"
+        ).fetchall()
+        conn.close()
+        assert len(rows) == 1
+        assert rows[0][0] == 999.0
+
+
+class TestSaveBacktestResults:
+    def test_saves_full_result(self, _isolated_db):
+        init_db(_isolated_db)
+        result = {
+            "strategy": "sma_crossover",
+            "run_date": "2024-06-01",
+            "sharpe": 1.5,
+            "sortino": 2.0,
+            "max_dd": -0.12,
+            "win_rate": 0.6,
+            "profit_factor": 1.8,
+            "parameters": '{"fast": 20, "slow": 50}',
+        }
+        save_backtest_results(result)
+
+        conn = sqlite3.connect(_isolated_db)
+        row = conn.execute("SELECT * FROM backtest_results").fetchone()
+        cols = [d[0] for d in conn.execute("SELECT * FROM backtest_results").description]
+        conn.close()
+
+        row_dict = dict(zip(cols, row))
+        assert row_dict["strategy"] == "sma_crossover"
+        assert row_dict["sharpe"] == 1.5
+        assert row_dict["parameters"] == '{"fast": 20, "slow": 50}'
+
+    def test_saves_minimal_result(self, _isolated_db):
+        init_db(_isolated_db)
+        save_backtest_results({"strategy": "buy_and_hold"})
+
+        conn = sqlite3.connect(_isolated_db)
+        row = conn.execute("SELECT strategy FROM backtest_results").fetchone()
+        conn.close()
+        assert row[0] == "buy_and_hold"
+
+    def test_multiple_saves(self, _isolated_db):
+        init_db(_isolated_db)
+        save_backtest_results({"strategy": "a", "sharpe": 1.0})
+        save_backtest_results({"strategy": "b", "sharpe": 2.0})
+
+        conn = sqlite3.connect(_isolated_db)
+        count = conn.execute("SELECT count(*) FROM backtest_results").fetchone()[0]
+        conn.close()
+        assert count == 2
