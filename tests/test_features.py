@@ -6,6 +6,11 @@ from src.features.momentum import compute_returns, compute_rsi, compute_macd, co
 from src.features.mean_reversion import compute_zscore, compute_bollinger_bands, compute_distance_from_ma
 from src.features.volatility import compute_historical_volatility, compute_atr, compute_garch_volatility
 from src.features.volume import compute_obv, compute_vwap, compute_volume_ratio
+from src.features.sentiment import (
+    compute_sentiment_moving_average,
+    compute_sentiment_momentum,
+    compute_fear_greed_index,
+)
 
 
 # ── Helpers ────────────────────────────────────────────────────────
@@ -834,3 +839,199 @@ class TestComputeVolumeRatio:
         result = compute_volume_ratio(volume, window=10)
 
         assert result.index.equals(volume.index)
+
+
+# ── Helpers for sentiment data ─────────────────────────────────────
+
+
+def _make_sentiment(n: int = 60) -> pd.Series:
+    """Generate a synthetic sentiment series oscillating around 0.5."""
+    np.random.seed(42)
+    dates = pd.bdate_range("2024-01-02", periods=n)
+    values = 0.5 + np.random.normal(0, 0.1, size=n)
+    return pd.Series(np.clip(values, 0, 1), index=dates, name="sentiment")
+
+
+# ── compute_sentiment_moving_average ───────────────────────────────
+
+
+class TestComputeSentimentMovingAverage:
+    def test_length_matches_input(self):
+        sentiment = _make_sentiment(60)
+        result = compute_sentiment_moving_average(sentiment)
+
+        assert len(result) == len(sentiment)
+        assert result.index.equals(sentiment.index)
+
+    def test_first_valid_index(self):
+        sentiment = _make_sentiment(60)
+        result = compute_sentiment_moving_average(sentiment, window=7)
+
+        assert pd.isna(result.iloc[5])
+        assert not pd.isna(result.iloc[6])
+
+    def test_known_value(self):
+        sentiment = pd.Series(
+            [0.1, 0.2, 0.3, 0.4, 0.5],
+            index=pd.date_range("2024-01-01", periods=5),
+        )
+        result = compute_sentiment_moving_average(sentiment, window=3)
+
+        assert result.iloc[2] == pytest.approx(0.2)
+        assert result.iloc[4] == pytest.approx(0.4)
+
+    def test_custom_window(self):
+        sentiment = _make_sentiment(60)
+        result = compute_sentiment_moving_average(sentiment, window=14)
+
+        assert pd.isna(result.iloc[12])
+        assert not pd.isna(result.iloc[13])
+
+    def test_smooths_spikes(self):
+        dates = pd.bdate_range("2024-01-01", periods=10)
+        sentiment = pd.Series([0.5] * 9 + [1.0], index=dates)
+        result = compute_sentiment_moving_average(sentiment, window=5)
+
+        # MA at last index averages [0.5, 0.5, 0.5, 0.5, 1.0] = 0.6
+        assert result.iloc[-1] == pytest.approx(0.6)
+
+    def test_constant_series(self):
+        dates = pd.bdate_range("2024-01-01", periods=20)
+        sentiment = pd.Series([0.7] * 20, index=dates)
+        result = compute_sentiment_moving_average(sentiment, window=5)
+
+        valid = result.iloc[4:]
+        assert np.allclose(valid, 0.7)
+
+
+# ── compute_sentiment_momentum ─────────────────────────────────────
+
+
+class TestComputeSentimentMomentum:
+    def test_length_matches_input(self):
+        sentiment = _make_sentiment(60)
+        result = compute_sentiment_momentum(sentiment)
+
+        assert len(result) == len(sentiment)
+        assert result.index.equals(sentiment.index)
+
+    def test_first_n_values_nan(self):
+        sentiment = _make_sentiment(60)
+        result = compute_sentiment_momentum(sentiment, window=5)
+
+        for i in range(5):
+            assert pd.isna(result.iloc[i])
+        assert not pd.isna(result.iloc[5])
+
+    def test_known_value(self):
+        sentiment = pd.Series(
+            [0.2, 0.4, 0.6, 0.8, 1.0],
+            index=pd.date_range("2024-01-01", periods=5),
+        )
+        result = compute_sentiment_momentum(sentiment, window=1)
+
+        assert result.iloc[1] == pytest.approx(0.2)
+        assert result.iloc[4] == pytest.approx(0.2)
+
+    def test_rising_sentiment_positive_momentum(self):
+        dates = pd.bdate_range("2024-01-01", periods=20)
+        sentiment = pd.Series(np.linspace(0.1, 0.9, 20), index=dates)
+        result = compute_sentiment_momentum(sentiment, window=5)
+
+        valid = result.iloc[5:]
+        assert (valid > 0).all()
+
+    def test_falling_sentiment_negative_momentum(self):
+        dates = pd.bdate_range("2024-01-01", periods=20)
+        sentiment = pd.Series(np.linspace(0.9, 0.1, 20), index=dates)
+        result = compute_sentiment_momentum(sentiment, window=5)
+
+        valid = result.iloc[5:]
+        assert (valid < 0).all()
+
+    def test_flat_sentiment_momentum_zero(self):
+        dates = pd.bdate_range("2024-01-01", periods=20)
+        sentiment = pd.Series([0.5] * 20, index=dates)
+        result = compute_sentiment_momentum(sentiment, window=5)
+
+        valid = result.iloc[5:]
+        assert np.allclose(valid, 0.0)
+
+
+# ── compute_fear_greed_index ───────────────────────────────────────
+
+
+class TestComputeFearGreedIndex:
+    def test_length_matches_input(self):
+        sentiment = _make_sentiment(60)
+        volatility = pd.Series(
+            np.random.uniform(0.1, 0.5, 60), index=sentiment.index
+        )
+        volume = pd.Series(
+            np.random.uniform(1e6, 5e6, 60), index=sentiment.index
+        )
+        result = compute_fear_greed_index(sentiment, volatility, volume)
+
+        assert len(result) == len(sentiment)
+        assert result.index.equals(sentiment.index)
+
+    def test_output_range(self):
+        sentiment = _make_sentiment(60)
+        volatility = pd.Series(
+            np.random.uniform(0.1, 0.5, 60), index=sentiment.index
+        )
+        volume = pd.Series(
+            np.random.uniform(1e6, 5e6, 60), index=sentiment.index
+        )
+        result = compute_fear_greed_index(sentiment, volatility, volume)
+
+        assert (result >= 0).all()
+        assert (result <= 100).all()
+
+    def test_high_sentiment_low_vol_gives_greed(self):
+        dates = pd.bdate_range("2024-01-01", periods=30)
+        sentiment = pd.Series(np.linspace(0.0, 1.0, 30), index=dates)
+        volatility = pd.Series(np.linspace(1.0, 0.0, 30), index=dates)
+        volume = pd.Series([1e6] * 30, index=dates)
+
+        result = compute_fear_greed_index(sentiment, volatility, volume)
+
+        # End of series: high sentiment, low vol → higher fear/greed
+        # Start of series: low sentiment, high vol → lower fear/greed
+        assert result.iloc[-1] > result.iloc[0]
+
+    def test_constant_inputs_gives_50(self):
+        dates = pd.bdate_range("2024-01-01", periods=30)
+        sentiment = pd.Series([0.5] * 30, index=dates)
+        volatility = pd.Series([0.2] * 30, index=dates)
+        volume = pd.Series([1e6] * 30, index=dates)
+
+        result = compute_fear_greed_index(sentiment, volatility, volume)
+
+        # All z-scores are 0 → raw is 0 → min=max → constant 50
+        assert np.allclose(result, 50.0)
+
+    def test_preserves_index(self):
+        sentiment = _make_sentiment(30)
+        volatility = pd.Series(
+            np.random.uniform(0.1, 0.5, 30), index=sentiment.index
+        )
+        volume = pd.Series(
+            np.random.uniform(1e6, 5e6, 30), index=sentiment.index
+        )
+        result = compute_fear_greed_index(sentiment, volatility, volume)
+
+        assert result.index.equals(sentiment.index)
+
+    def test_min_is_zero_max_is_hundred(self):
+        sentiment = _make_sentiment(100)
+        volatility = pd.Series(
+            np.random.uniform(0.05, 0.6, 100), index=sentiment.index
+        )
+        volume = pd.Series(
+            np.random.uniform(1e5, 1e7, 100), index=sentiment.index
+        )
+        result = compute_fear_greed_index(sentiment, volatility, volume)
+
+        assert result.min() == pytest.approx(0.0)
+        assert result.max() == pytest.approx(100.0)
