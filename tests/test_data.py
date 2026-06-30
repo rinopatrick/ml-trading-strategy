@@ -6,6 +6,11 @@ import pytest
 from src.data.stock_data import fetch_ohlcv, fetch_fundamentals
 from src.data.crypto_data import fetch_ohlcv as crypto_fetch_ohlcv
 from src.data.crypto_data import fetch_onchain_metrics
+from src.data.sentiment import (
+    compute_sentiment_score,
+    fetch_twitter_sentiment,
+    fetch_reddit_sentiment,
+)
 
 
 def _make_history_df():
@@ -249,3 +254,73 @@ class TestFetchOnchainMetrics:
         result = fetch_onchain_metrics("SOL")
 
         assert result["asset"] == "SOL"
+
+
+# ── Sentiment data tests ──────────────────────────────────────────
+
+
+class TestComputeSentimentScore:
+    def test_returns_float_in_range(self):
+        score = compute_sentiment_score(["I love this stock!"])
+        assert isinstance(score, float)
+        assert -1.0 <= score <= 1.0
+
+    def test_positive_text(self):
+        score = compute_sentiment_score(["amazing earnings, bullish breakout"])
+        assert score > 0
+
+    def test_negative_text(self):
+        score = compute_sentiment_score(["terrible crash, massive losses, bearish"])
+        assert score < 0
+
+    def test_empty_list_returns_zero(self):
+        assert compute_sentiment_score([]) == 0.0
+
+    def test_multiple_texts_averaged(self):
+        texts = ["great stock", "awful decline"]
+        score = compute_sentiment_score(texts)
+        assert -1.0 <= score <= 1.0
+
+    def test_neutral_text(self):
+        score = compute_sentiment_score(["the stock traded today"])
+        assert -0.2 <= score <= 0.2
+
+
+class TestFetchTwitterSentiment:
+    def test_returns_correct_structure(self):
+        result = fetch_twitter_sentiment("AAPL", days=7)
+
+        assert list(result.columns) == ["date", "symbol", "sentiment_score", "tweet_count"]
+        assert len(result) == 7
+        assert (result["symbol"] == "AAPL").all()
+
+    def test_sentiment_score_range(self):
+        result = fetch_twitter_sentiment("TSLA", days=30)
+
+        assert (result["sentiment_score"] >= -1.0).all()
+        assert (result["sentiment_score"] <= 1.0).all()
+
+    def test_tweet_count_positive(self):
+        result = fetch_twitter_sentiment("MSFT")
+
+        assert (result["tweet_count"] > 0).all()
+
+
+class TestFetchRedditSentiment:
+    def test_returns_correct_structure(self):
+        result = fetch_reddit_sentiment("BTC", days=14)
+
+        assert list(result.columns) == ["date", "symbol", "sentiment_score", "post_count"]
+        assert len(result) == 14
+        assert (result["symbol"] == "BTC").all()
+
+    def test_sentiment_score_range(self):
+        result = fetch_reddit_sentiment("ETH", days=30)
+
+        assert (result["sentiment_score"] >= -1.0).all()
+        assert (result["sentiment_score"] <= 1.0).all()
+
+    def test_post_count_positive(self):
+        result = fetch_reddit_sentiment("SOL")
+
+        assert (result["post_count"] > 0).all()
