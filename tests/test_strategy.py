@@ -6,6 +6,7 @@ from src.strategy.momentum import MomentumStrategy
 from src.strategy.mean_reversion import MeanReversionStrategy
 from src.strategy.stat_arb import StatArbStrategy
 from src.strategy.regime import RegimeDetector
+from src.strategy.portfolio import PortfolioManager
 
 
 # ── Helpers ────────────────────────────────────────────────────────
@@ -806,3 +807,210 @@ class TestRegimeDetectorExtractFeatures:
         features = RegimeDetector._extract_features(data)
 
         assert not np.isnan(features).any()
+
+
+# ── PortfolioManager.__init__ ───────────────────────────────────────
+
+
+class TestPortfolioManagerInit:
+    def test_defaults(self):
+        strat = MomentumStrategy()
+        pm = PortfolioManager([strat])
+        assert pm.strategies == [strat]
+        assert "bull" in pm.allocation
+        assert "bear" in pm.allocation
+        assert "sideways" in pm.allocation
+
+    def test_custom_allocation(self):
+        strat = MomentumStrategy()
+        alloc = {"bull": {"momentum": 1.0}}
+        pm = PortfolioManager([strat], allocation=alloc)
+        assert pm.allocation == alloc
+
+    def test_empty_strategies_raises(self):
+        with pytest.raises(ValueError, match="strategies must not be empty"):
+            PortfolioManager([])
+
+
+# ── PortfolioManager.allocate_capital ────────────────────────────────
+
+
+class TestAllocateCapital:
+    def test_bull_regime(self):
+        pm = PortfolioManager([MomentumStrategy()])
+        alloc = pm.allocate_capital("bull")
+        assert isinstance(alloc, dict)
+        assert alloc["momentum"] == 0.5
+        assert alloc["mean_reversion"] == 0.2
+        assert alloc["stat_arb"] == 0.3
+
+    def test_bear_regime(self):
+        pm = PortfolioManager([MomentumStrategy()])
+        alloc = pm.allocate_capital("bear")
+        assert alloc["mean_reversion"] == 0.5
+        assert alloc["momentum"] == 0.2
+
+    def test_sideways_regime(self):
+        pm = PortfolioManager([MomentumStrategy()])
+        alloc = pm.allocate_capital("sideways")
+        assert alloc["stat_arb"] == 0.5
+
+    def test_weights_sum_to_one(self):
+        pm = PortfolioManager([MomentumStrategy()])
+        for regime in ("bull", "bear", "sideways"):
+            alloc = pm.allocate_capital(regime)
+            assert sum(alloc.values()) == pytest.approx(1.0)
+
+    def test_unknown_regime_raises(self):
+        pm = PortfolioManager([MomentumStrategy()])
+        with pytest.raises(ValueError, match="Unknown regime"):
+            pm.allocate_capital("volatile")
+
+    def test_returns_copy(self):
+        pm = PortfolioManager([MomentumStrategy()])
+        a1 = pm.allocate_capital("bull")
+        a2 = pm.allocate_capital("bull")
+        a1["momentum"] = 999
+        assert a2["momentum"] != 999
+
+
+# ── PortfolioManager.compute_positions ───────────────────────────────
+
+
+class TestComputePositions:
+    def test_empty_signals_returns_empty(self):
+        pm = PortfolioManager([MomentumStrategy()])
+        assert pm.compute_positions({}, 100_000) == {}
+
+    def test_returns_dict(self):
+        pm = PortfolioManager([MomentumStrategy()])
+        signals = {"momentum": {"AAPL": 0.5, "MSFT": 0.3}}
+        positions = pm.compute_positions(signals, 100_000)
+        assert isinstance(positions, dict)
+
+    def test_positions_scaled_by_capital(self):
+        pm = PortfolioManager([MomentumStrategy()])
+        signals = {"momentum": {"AAPL": 1.0}}
+        positions = pm.compute_positions(signals, 100_000)
+        # momentum weight in default allocation is 0.5 (bull default)
+        assert positions["AAPL"] == pytest.approx(0.5 * 100_000)
+
+    def test_multiple_strategies_combine(self):
+        pm = PortfolioManager([MomentumStrategy()])
+        signals = {
+            "momentum": {"AAPL": 1.0},
+            "mean_reversion": {"AAPL": -0.5},
+        }
+        positions = pm.compute_positions(signals, 100_000)
+        # Both look up from first regime (bull): momentum=0.5, mean_reversion=0.2
+        # AAPL: 1.0 * 0.5 + (-0.5) * 0.2 = 0.4
+        assert positions["AAPL"] == pytest.approx(0.4 * 100_000)
+
+    def test_unknown_strategy_gets_zero_weight(self):
+        pm = PortfolioManager([MomentumStrategy()])
+        signals = {"unknown_strat": {"AAPL": 1.0}}
+        positions = pm.compute_positions(signals, 100_000)
+        assert positions["AAPL"] == pytest.approx(0.0)
+
+    def test_multiple_assets(self):
+        pm = PortfolioManager([MomentumStrategy()])
+        signals = {"momentum": {"AAPL": 0.5, "MSFT": -0.3, "GOOG": 0.2}}
+        positions = pm.compute_positions(signals, 200_000)
+        assert len(positions) == 3
+        assert positions["AAPL"] == pytest.approx(0.5 * 0.5 * 200_000)
+        assert positions["MSFT"] == pytest.approx(-0.3 * 0.5 * 200_000)
+
+
+# ── PortfolioManager.apply_kelly_criterion ───────────────────────────
+
+
+class TestApplyKellyCriterion:
+    def test_fair_coin_even_odds(self):
+        """50/50 with even odds → Kelly = 0."""
+        frac = PortfolioManager.apply_kelly_criterion(
+            win_rate=0.5, avg_win=1.0, avg_loss=1.0
+        )
+        assert frac == pytest.approx(0.0)
+
+    def test_positive_edge(self):
+        """60% win rate, even odds → Kelly = 0.2."""
+        frac = PortfolioManager.apply_kelly_criterion(
+            win_rate=0.6, avg_win=1.0, avg_loss=1.0
+        )
+        assert frac == pytest.approx(0.2)
+
+    def test_high_edge(self):
+        """70% win rate, 2:1 payoff → Kelly ≈ 0.55."""
+        frac = PortfolioManager.apply_kelly_criterion(
+            win_rate=0.7, avg_win=2.0, avg_loss=1.0
+        )
+        expected = (0.7 * 2.0 - 0.3) / 2.0  # 0.55
+        assert frac == pytest.approx(expected)
+
+    def test_negative_edge_returns_zero(self):
+        """30% win rate, even odds → negative Kelly → clamped to 0."""
+        frac = PortfolioManager.apply_kelly_criterion(
+            win_rate=0.3, avg_win=1.0, avg_loss=1.0
+        )
+        assert frac == 0.0
+
+    def test_perfect_win_rate(self):
+        """100% win rate → Kelly = 1.0 (bet everything)."""
+        frac = PortfolioManager.apply_kelly_criterion(
+            win_rate=1.0, avg_win=1.0, avg_loss=1.0
+        )
+        assert frac == pytest.approx(1.0)
+
+    def test_zero_win_rate(self):
+        """0% win rate → Kelly = -1 → clamped to 0."""
+        frac = PortfolioManager.apply_kelly_criterion(
+            win_rate=0.0, avg_win=1.0, avg_loss=1.0
+        )
+        assert frac == 0.0
+
+    def test_high_payoff_compensates_low_win_rate(self):
+        """40% win but 5:1 payoff → strong positive Kelly."""
+        frac = PortfolioManager.apply_kelly_criterion(
+            win_rate=0.4, avg_win=5.0, avg_loss=1.0
+        )
+        expected = (0.4 * 5.0 - 0.6) / 5.0  # 0.28
+        assert frac == pytest.approx(expected)
+
+    def test_clamped_at_one(self):
+        """Kelly is always ≤ 1 for valid inputs; verify high-edge near boundary."""
+        # With p=0.8, b=3: Kelly = (0.8*3 - 0.2)/3 = 2.2/3 ≈ 0.733
+        frac = PortfolioManager.apply_kelly_criterion(
+            win_rate=0.8, avg_win=3.0, avg_loss=1.0
+        )
+        assert 0.0 <= frac <= 1.0
+        assert frac == pytest.approx(2.2 / 3.0)
+
+    def test_negative_avg_loss_raises(self):
+        with pytest.raises(ValueError, match="avg_loss must be > 0"):
+            PortfolioManager.apply_kelly_criterion(
+                win_rate=0.5, avg_win=1.0, avg_loss=-1.0
+            )
+
+    def test_zero_avg_loss_raises(self):
+        with pytest.raises(ValueError, match="avg_loss must be > 0"):
+            PortfolioManager.apply_kelly_criterion(
+                win_rate=0.5, avg_win=1.0, avg_loss=0.0
+            )
+
+    def test_negative_avg_win_raises(self):
+        with pytest.raises(ValueError, match="avg_win must be > 0"):
+            PortfolioManager.apply_kelly_criterion(
+                win_rate=0.5, avg_win=-1.0, avg_loss=1.0
+            )
+
+    def test_win_rate_above_one_raises(self):
+        with pytest.raises(ValueError, match="win_rate must be between 0 and 1"):
+            PortfolioManager.apply_kelly_criterion(
+                win_rate=1.5, avg_win=1.0, avg_loss=1.0
+            )
+
+    def test_win_rate_below_zero_raises(self):
+        with pytest.raises(ValueError, match="win_rate must be between 0 and 1"):
+            PortfolioManager.apply_kelly_criterion(
+                win_rate=-0.1, avg_win=1.0, avg_loss=1.0
+            )
