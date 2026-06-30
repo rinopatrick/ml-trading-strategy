@@ -5,6 +5,7 @@ import pytest
 from src.features.momentum import compute_returns, compute_rsi, compute_macd, compute_roc
 from src.features.mean_reversion import compute_zscore, compute_bollinger_bands, compute_distance_from_ma
 from src.features.volatility import compute_historical_volatility, compute_atr, compute_garch_volatility
+from src.features.volume import compute_obv, compute_vwap, compute_volume_ratio
 
 
 # ── Helpers ────────────────────────────────────────────────────────
@@ -620,3 +621,216 @@ class TestComputeGarchVolatility:
         calm_avg = result.iloc[100:140].mean()
         shock_avg = result.iloc[170:].mean()
         assert shock_avg > calm_avg
+
+
+# ── Helpers for OHLCV data ─────────────────────────────────────────
+
+
+def _make_ohlcv(n: int = 60) -> tuple[pd.Series, pd.Series, pd.Series, pd.Series]:
+    """Generate synthetic OHLCV data with a consistent index."""
+    np.random.seed(42)
+    dates = pd.bdate_range("2024-01-02", periods=n)
+    log_returns = np.random.normal(loc=0.001, scale=0.02, size=n)
+    close_vals = 100.0 * np.exp(np.cumsum(log_returns))
+    spread = np.abs(np.random.normal(loc=0.5, scale=0.2, size=n))
+    high_vals = close_vals + spread
+    low_vals = close_vals - spread
+    volume_vals = np.random.uniform(1e6, 5e6, size=n)
+    high = pd.Series(high_vals, index=dates, name="high")
+    low = pd.Series(low_vals, index=dates, name="low")
+    close = pd.Series(close_vals, index=dates, name="close")
+    volume = pd.Series(volume_vals, index=dates, name="volume")
+    return high, low, close, volume
+
+
+# ── compute_obv ─────────────────────────────────────────────────────
+
+
+class TestComputeObv:
+    def test_length_matches_input(self):
+        high, low, close, volume = _make_ohlcv(60)
+        result = compute_obv(close, volume)
+
+        assert len(result) == len(close)
+        assert result.index.equals(close.index)
+
+    def test_first_value_zero(self):
+        high, low, close, volume = _make_ohlcv(60)
+        result = compute_obv(close, volume)
+
+        # First diff is NaN → treated as 0 → first OBV = 0
+        assert result.iloc[0] == 0
+
+    def test_monotonic_up_all_positive(self):
+        dates = pd.bdate_range("2024-01-02", periods=5)
+        close = pd.Series([100, 101, 102, 103, 104], index=dates, dtype=float)
+        volume = pd.Series([1000, 1000, 1000, 1000, 1000], index=dates, dtype=float)
+        result = compute_obv(close, volume)
+
+        # Every bar is an up-close → OBV increases each bar
+        assert result.iloc[-1] == 4000
+
+    def test_monotonic_down_all_negative(self):
+        dates = pd.bdate_range("2024-01-02", periods=5)
+        close = pd.Series([104, 103, 102, 101, 100], index=dates, dtype=float)
+        volume = pd.Series([1000, 1000, 1000, 1000, 1000], index=dates, dtype=float)
+        result = compute_obv(close, volume)
+
+        # First diff is NaN → 0, then 4 down bars → OBV = -4000
+        assert result.iloc[-1] == -4000
+
+    def test_known_value(self):
+        dates = pd.bdate_range("2024-01-02", periods=4)
+        close = pd.Series([100.0, 102.0, 101.0, 103.0], index=dates)
+        volume = pd.Series([1000, 2000, 3000, 4000], index=dates, dtype=float)
+        result = compute_obv(close, volume)
+
+        # idx0: diff=NaN→0 → OBV=0
+        # idx1: up(+1) → OBV=0+2000=2000
+        # idx2: down(-1) → OBV=2000-3000=-1000
+        # idx3: up(+1) → OBV=-1000+4000=3000
+        assert result.iloc[0] == 0
+        assert result.iloc[1] == 2000
+        assert result.iloc[2] == -1000
+        assert result.iloc[3] == 3000
+
+    def test_flat_close_obv_stays_zero(self):
+        dates = pd.bdate_range("2024-01-02", periods=5)
+        close = pd.Series([100.0] * 5, index=dates)
+        volume = pd.Series([1000, 2000, 3000, 4000, 5000], index=dates, dtype=float)
+        result = compute_obv(close, volume)
+
+        # All diffs are 0 → OBV stays at 0
+        assert (result == 0).all()
+
+    def test_preserves_index(self):
+        high, low, close, volume = _make_ohlcv(30)
+        result = compute_obv(close, volume)
+
+        assert result.index.equals(close.index)
+
+
+# ── compute_vwap ─────────────────────────────────────────────────────
+
+
+class TestComputeVwap:
+    def test_length_matches_input(self):
+        high, low, close, volume = _make_ohlcv(60)
+        result = compute_vwap(high, low, close, volume)
+
+        assert len(result) == len(close)
+        assert result.index.equals(close.index)
+
+    def test_first_value_equals_typical_price(self):
+        high, low, close, volume = _make_ohlcv(60)
+        result = compute_vwap(high, low, close, volume)
+
+        # First bar: cum_tp_vol / cum_vol = tp*vol / vol = tp
+        expected_tp = (high.iloc[0] + low.iloc[0] + close.iloc[0]) / 3.0
+        assert result.iloc[0] == pytest.approx(expected_tp)
+
+    def test_known_value(self):
+        dates = pd.bdate_range("2024-01-02", periods=3)
+        high = pd.Series([110.0, 115.0, 120.0], index=dates)
+        low = pd.Series([100.0, 105.0, 110.0], index=dates)
+        close = pd.Series([105.0, 112.0, 118.0], index=dates)
+        volume = pd.Series([1000, 2000, 3000], index=dates, dtype=float)
+
+        result = compute_vwap(high, low, close, volume)
+
+        tp0 = (110 + 100 + 105) / 3  # 105
+        tp1 = (115 + 105 + 112) / 3  # 110.667
+        tp2 = (120 + 110 + 118) / 3  # 116
+
+        cum_tp_vol_2 = tp0 * 1000 + tp1 * 2000 + tp2 * 3000
+        cum_vol_2 = 1000 + 2000 + 3000
+        expected = cum_tp_vol_2 / cum_vol_2
+
+        assert result.iloc[2] == pytest.approx(expected)
+
+    def test_vwap_between_low_and_high(self):
+        high, low, close, volume = _make_ohlcv(60)
+        result = compute_vwap(high, low, close, volume)
+
+        # VWAP is a weighted average of typical prices, should be bounded
+        assert (result >= low.min()).all()
+        assert (result <= high.max()).all()
+
+    def test_preserves_index(self):
+        high, low, close, volume = _make_ohlcv(30)
+        result = compute_vwap(high, low, close, volume)
+
+        assert result.index.equals(close.index)
+
+    def test_flat_ohlc_vwap_equals_price(self):
+        dates = pd.bdate_range("2024-01-02", periods=5)
+        high = pd.Series([105.0] * 5, index=dates)
+        low = pd.Series([95.0] * 5, index=dates)
+        close = pd.Series([100.0] * 5, index=dates)
+        volume = pd.Series([1000, 2000, 3000, 4000, 5000], index=dates, dtype=float)
+
+        result = compute_vwap(high, low, close, volume)
+
+        # All typical prices are 100 → VWAP is always 100
+        assert np.allclose(result, 100.0)
+
+
+# ── compute_volume_ratio ─────────────────────────────────────────────
+
+
+class TestComputeVolumeRatio:
+    def test_length_matches_input(self):
+        high, low, close, volume = _make_ohlcv(60)
+        result = compute_volume_ratio(volume)
+
+        assert len(result) == len(volume)
+        assert result.index.equals(volume.index)
+
+    def test_first_valid_index(self):
+        high, low, close, volume = _make_ohlcv(60)
+        result = compute_volume_ratio(volume, window=20)
+
+        assert pd.isna(result.iloc[18])
+        assert not pd.isna(result.iloc[19])
+
+    def test_constant_volume_ratio_one(self):
+        dates = pd.bdate_range("2024-01-02", periods=30)
+        volume = pd.Series([1000.0] * 30, index=dates)
+        result = compute_volume_ratio(volume, window=10)
+
+        valid = result.iloc[9:]
+        assert np.allclose(valid, 1.0)
+
+    def test_known_value(self):
+        dates = pd.bdate_range("2024-01-02", periods=5)
+        volume = pd.Series([100, 200, 300, 400, 500], index=dates, dtype=float)
+        result = compute_volume_ratio(volume, window=5)
+
+        # Window=5 for last bar: mean(100..500) = 300, ratio = 500/300
+        assert result.iloc[-1] == pytest.approx(500 / 300)
+
+    def test_custom_window(self):
+        high, low, close, volume = _make_ohlcv(60)
+        r10 = compute_volume_ratio(volume, window=10)
+        r30 = compute_volume_ratio(volume, window=30)
+
+        assert pd.isna(r10.iloc[8])
+        assert not pd.isna(r10.iloc[9])
+        assert pd.isna(r29 := r30.iloc[28])  # noqa: F841
+        assert not pd.isna(r30.iloc[29])
+
+    def test_spike_detected(self):
+        dates = pd.bdate_range("2024-01-02", periods=30)
+        volume = pd.Series([1000.0] * 30, index=dates)
+        volume.iloc[25] = 5000.0  # spike
+        result = compute_volume_ratio(volume, window=20)
+
+        # Rolling window of 20 includes the spike bar: mean=(19*1000+5000)/20=1200
+        # Ratio = 5000/1200 ≈ 4.167
+        assert result.iloc[25] == pytest.approx(5000 / 1200, rel=0.01)
+
+    def test_preserves_index(self):
+        high, low, close, volume = _make_ohlcv(30)
+        result = compute_volume_ratio(volume, window=10)
+
+        assert result.index.equals(volume.index)
