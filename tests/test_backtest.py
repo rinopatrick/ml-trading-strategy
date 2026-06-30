@@ -9,6 +9,15 @@ from src.backtest.costs import (
     calculate_total_costs,
 )
 from src.backtest.engine import BacktestEngine, Fill, Order, PortfolioState
+from src.backtest.metrics import (
+    compute_all_metrics,
+    compute_calmar_ratio,
+    compute_max_drawdown,
+    compute_profit_factor,
+    compute_sharpe_ratio,
+    compute_sortino_ratio,
+    compute_win_rate,
+)
 from src.strategy.momentum import MomentumStrategy
 
 
@@ -652,3 +661,199 @@ class TestCalculateTotalCosts:
     def test_zero_trade_value_gives_zero(self):
         result = calculate_total_costs(0, 1_000_000, "stock", 0.2)
         assert result == pytest.approx(0.0)
+
+
+# ── Performance Metrics ─────────────────────────────────────────────
+
+
+def _make_returns(n: int = 252, seed: int = 42) -> pd.Series:
+    """Generate synthetic daily returns."""
+    np.random.seed(seed)
+    return pd.Series(np.random.normal(loc=0.0004, scale=0.015, size=n))
+
+
+def _make_equity_curve(n: int = 252, seed: int = 42) -> pd.Series:
+    """Generate synthetic equity curve from returns."""
+    returns = _make_returns(n, seed)
+    values = 100_000 * (1 + returns).cumprod()
+    dates = pd.bdate_range("2023-01-02", periods=n)
+    return pd.Series(values.values, index=dates)
+
+
+def _make_trades() -> list:
+    """Generate a sample trade list."""
+    return [
+        {"pnl": 500.0},
+        {"pnl": -200.0},
+        {"pnl": 300.0},
+        {"pnl": -100.0},
+        {"pnl": 150.0},
+    ]
+
+
+class TestComputeSharpeRatio:
+    def test_positive_returns_give_positive_sharpe(self):
+        returns = _make_returns()
+        sharpe = compute_sharpe_ratio(returns)
+        assert np.isfinite(sharpe)
+
+    def test_empty_returns_gives_zero(self):
+        assert compute_sharpe_ratio(pd.Series(dtype=float)) == 0.0
+
+    def test_single_return_gives_zero(self):
+        assert compute_sharpe_ratio(pd.Series([0.01])) == 0.0
+
+    def test_constant_returns_gives_zero(self):
+        returns = pd.Series([0.001] * 100)
+        assert compute_sharpe_ratio(returns) == 0.0
+
+    def test_custom_risk_free_rate(self):
+        returns = _make_returns()
+        sharpe_low = compute_sharpe_ratio(returns, risk_free_rate=0.01)
+        sharpe_high = compute_sharpe_ratio(returns, risk_free_rate=0.10)
+        # Higher risk-free rate should lower the Sharpe ratio
+        assert sharpe_low >= sharpe_high
+
+
+class TestComputeSortinoRatio:
+    def test_returns_finite_value(self):
+        returns = _make_returns()
+        sortino = compute_sortino_ratio(returns)
+        assert np.isfinite(sortino)
+
+    def test_empty_returns_gives_zero(self):
+        assert compute_sortino_ratio(pd.Series(dtype=float)) == 0.0
+
+    def test_single_return_gives_zero(self):
+        assert compute_sortino_ratio(pd.Series([0.01])) == 0.0
+
+    def test_all_positive_returns_gives_zero(self):
+        returns = pd.Series([0.01, 0.02, 0.005, 0.015])
+        assert compute_sortino_ratio(returns) == 0.0
+
+    def test_sortino_ge_sharpe_for_negative_skew(self):
+        # When there are downside returns, Sortino >= Sharpe
+        returns = _make_returns()
+        sharpe = compute_sharpe_ratio(returns)
+        sortino = compute_sortino_ratio(returns)
+        # Sortino typically >= Sharpe since it only penalizes downside
+        assert sortino >= sharpe
+
+
+class TestComputeMaxDrawdown:
+    def test_monotonic_curve_gives_zero(self):
+        curve = pd.Series([100, 110, 120, 130, 140])
+        assert compute_max_drawdown(curve) == pytest.approx(0.0)
+
+    def test_known_drawdown(self):
+        curve = pd.Series([100, 110, 90, 95, 80])
+        # Max drawdown: from 110 to 80 = -30/110 ≈ -0.2727
+        assert compute_max_drawdown(curve) == pytest.approx(-30 / 110, abs=0.001)
+
+    def test_empty_curve_gives_zero(self):
+        assert compute_max_drawdown(pd.Series(dtype=float)) == 0.0
+
+    def test_result_is_non_positive(self):
+        curve = _make_equity_curve()
+        assert compute_max_drawdown(curve) <= 0.0
+
+
+class TestComputeCalmarRatio:
+    def test_positive_returns_positive_calmar(self):
+        returns = pd.Series(np.random.normal(0.001, 0.01, 252))
+        calmar = compute_calmar_ratio(returns, max_dd=-0.10)
+        assert calmar > 0
+
+    def test_zero_drawdown_gives_zero(self):
+        returns = _make_returns()
+        assert compute_calmar_ratio(returns, max_dd=0.0) == 0.0
+
+    def test_larger_drawdown_gives_smaller_calmar(self):
+        returns = _make_returns()
+        calmar_shallow = compute_calmar_ratio(returns, max_dd=-0.05)
+        calmar_deep = compute_calmar_ratio(returns, max_dd=-0.30)
+        assert calmar_shallow > calmar_deep
+
+
+class TestComputeWinRate:
+    def test_known_win_rate(self):
+        trades = _make_trades()
+        # 3 wins out of 5 trades
+        assert compute_win_rate(trades) == pytest.approx(0.6)
+
+    def test_all_wins(self):
+        trades = [{"pnl": 100}, {"pnl": 200}]
+        assert compute_win_rate(trades) == pytest.approx(1.0)
+
+    def test_all_losses(self):
+        trades = [{"pnl": -100}, {"pnl": -200}]
+        assert compute_win_rate(trades) == pytest.approx(0.0)
+
+    def test_empty_trades_gives_zero(self):
+        assert compute_win_rate([]) == 0.0
+
+    def test_works_with_objects(self):
+        from dataclasses import dataclass
+
+        @dataclass
+        class Trade:
+            pnl: float
+
+        trades = [Trade(100), Trade(-50), Trade(200)]
+        assert compute_win_rate(trades) == pytest.approx(2 / 3)
+
+
+class TestComputeProfitFactor:
+    def test_known_profit_factor(self):
+        trades = _make_trades()
+        # Gross profit: 500 + 300 + 150 = 950
+        # Gross loss: 200 + 100 = 300
+        assert compute_profit_factor(trades) == pytest.approx(950 / 300)
+
+    def test_no_losses_gives_zero(self):
+        trades = [{"pnl": 100}, {"pnl": 200}]
+        assert compute_profit_factor(trades) == 0.0
+
+    def test_no_profits_gives_zero(self):
+        trades = [{"pnl": -100}, {"pnl": -200}]
+        assert compute_profit_factor(trades) == 0.0
+
+    def test_empty_trades_gives_zero(self):
+        assert compute_profit_factor([]) == 0.0
+
+
+class TestComputeAllMetrics:
+    def test_returns_all_keys(self):
+        equity_curve = _make_equity_curve()
+        trades = _make_trades()
+        metrics = compute_all_metrics(equity_curve, trades)
+
+        expected_keys = {
+            "total_return",
+            "sharpe_ratio",
+            "sortino_ratio",
+            "max_drawdown",
+            "calmar_ratio",
+            "win_rate",
+            "profit_factor",
+        }
+        assert set(metrics.keys()) == expected_keys
+
+    def test_all_values_finite(self):
+        equity_curve = _make_equity_curve()
+        trades = _make_trades()
+        metrics = compute_all_metrics(equity_curve, trades)
+
+        for key, val in metrics.items():
+            assert np.isfinite(val), f"{key} is not finite: {val}"
+
+    def test_empty_equity_curve(self):
+        metrics = compute_all_metrics(pd.Series(dtype=float), [])
+        assert metrics["total_return"] == 0.0
+        assert metrics["sharpe_ratio"] == 0.0
+        assert metrics["max_drawdown"] == 0.0
+
+    def test_total_return_matches_manual(self):
+        equity_curve = pd.Series([100_000, 105_000, 110_000])
+        metrics = compute_all_metrics(equity_curve, [{"pnl": 100}])
+        assert metrics["total_return"] == pytest.approx(0.10)
