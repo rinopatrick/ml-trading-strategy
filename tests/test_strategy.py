@@ -5,6 +5,7 @@ import pytest
 from src.strategy.momentum import MomentumStrategy
 from src.strategy.mean_reversion import MeanReversionStrategy
 from src.strategy.stat_arb import StatArbStrategy
+from src.strategy.regime import RegimeDetector
 
 
 # ── Helpers ────────────────────────────────────────────────────────
@@ -625,3 +626,183 @@ class TestStatArbGenerateSignals:
         signals = strat.generate_signals(spread)
 
         assert (signals == 0.0).all()
+
+
+# ── RegimeDetector helpers ───────────────────────────────────────────
+
+
+def _make_regime_data(
+    n_assets: int = 5, n_days: int = 300, seed: int = 42
+) -> pd.DataFrame:
+    """Generate synthetic multi-regime price data.
+
+    Creates three phases: bear (declining), sideways (flat), and bull
+    (rising) so the HMM has a clear structure to discover.
+    """
+    np.random.seed(seed)
+    dates = pd.bdate_range("2023-01-02", periods=n_days)
+    third = n_days // 3
+    data = {}
+    for i in range(n_assets):
+        bear = 100.0 * np.exp(np.cumsum(np.random.normal(-0.002, 0.015, third)))
+        side = bear[-1] * np.exp(np.cumsum(np.random.normal(0.0, 0.01, third)))
+        bull = side[-1] * np.exp(np.cumsum(np.random.normal(0.002, 0.015, third)))
+        data[f"ASSET_{i}"] = np.concatenate([bear, side, bull])
+    return pd.DataFrame(data, index=dates)
+
+
+def _make_short_price_data(
+    n_assets: int = 3, n_days: int = 50, seed: int = 99
+) -> pd.DataFrame:
+    """Short random-walk price data."""
+    np.random.seed(seed)
+    dates = pd.bdate_range("2024-01-02", periods=n_days)
+    data = {}
+    for i in range(n_assets):
+        returns = np.random.normal(0.0003, 0.015, n_days)
+        data[f"A{i}"] = 100.0 * np.exp(np.cumsum(returns))
+    return pd.DataFrame(data, index=dates)
+
+
+# ── RegimeDetector.__init__ ─────────────────────────────────────────
+
+
+class TestRegimeDetectorInit:
+    def test_defaults(self):
+        det = RegimeDetector()
+        assert det.n_regimes == 3
+        assert det._fitted is False
+
+    def test_custom_n_regimes(self):
+        det = RegimeDetector(n_regimes=4)
+        assert det.n_regimes == 4
+
+    def test_n_regimes_too_small_raises(self):
+        with pytest.raises(ValueError, match="n_regimes must be >= 2"):
+            RegimeDetector(n_regimes=1)
+
+
+# ── RegimeDetector.fit ──────────────────────────────────────────────
+
+
+class TestRegimeDetectorFit:
+    def test_fit_sets_fitted_flag(self):
+        data = _make_regime_data()
+        det = RegimeDetector()
+        det.fit(data)
+        assert det._fitted is True
+
+    def test_fit_empty_data_raises(self):
+        det = RegimeDetector()
+        with pytest.raises(ValueError, match="data must not be empty"):
+            det.fit(pd.DataFrame())
+
+
+# ── RegimeDetector.detect_regime ────────────────────────────────────
+
+
+class TestRegimeDetectorDetectRegime:
+    def test_returns_string(self):
+        data = _make_regime_data()
+        det = RegimeDetector()
+        det.fit(data)
+        regime = det.detect_regime(data)
+
+        assert isinstance(regime, str)
+
+    def test_regime_in_valid_set(self):
+        data = _make_regime_data()
+        det = RegimeDetector()
+        det.fit(data)
+        regime = det.detect_regime(data)
+
+        assert regime in {"bull", "bear", "sideways"}
+
+    def test_not_fitted_raises(self):
+        det = RegimeDetector()
+        data = _make_regime_data()
+        with pytest.raises(RuntimeError, match="Model not fitted"):
+            det.detect_regime(data)
+
+    def test_detect_on_subset(self):
+        """Detecting on a subset of the training data should work."""
+        data = _make_regime_data()
+        det = RegimeDetector()
+        det.fit(data)
+        # Use last 100 rows
+        regime = det.detect_regime(data.iloc[-100:])
+        assert regime in {"bull", "bear", "sideways"}
+
+
+# ── RegimeDetector.get_regime_probabilities ─────────────────────────
+
+
+class TestRegimeDetectorGetProbabilities:
+    def test_returns_dict(self):
+        data = _make_regime_data()
+        det = RegimeDetector()
+        det.fit(data)
+        probs = det.get_regime_probabilities(data)
+
+        assert isinstance(probs, dict)
+
+    def test_dict_keys_are_regime_labels(self):
+        data = _make_regime_data()
+        det = RegimeDetector()
+        det.fit(data)
+        probs = det.get_regime_probabilities(data)
+
+        assert set(probs.keys()) == {"bull", "bear", "sideways"}
+
+    def test_probs_sum_to_one(self):
+        data = _make_regime_data()
+        det = RegimeDetector()
+        det.fit(data)
+        probs = det.get_regime_probabilities(data)
+
+        assert sum(probs.values()) == pytest.approx(1.0, abs=0.01)
+
+    def test_all_probs_non_negative(self):
+        data = _make_regime_data()
+        det = RegimeDetector()
+        det.fit(data)
+        probs = det.get_regime_probabilities(data)
+
+        assert all(v >= 0.0 for v in probs.values())
+
+    def test_not_fitted_raises(self):
+        det = RegimeDetector()
+        data = _make_regime_data()
+        with pytest.raises(RuntimeError, match="Model not fitted"):
+            det.get_regime_probabilities(data)
+
+
+# ── RegimeDetector._extract_features ────────────────────────────────
+
+
+class TestRegimeDetectorExtractFeatures:
+    def test_returns_ndarray(self):
+        data = _make_short_price_data()
+        features = RegimeDetector._extract_features(data)
+
+        assert isinstance(features, np.ndarray)
+
+    def test_three_columns(self):
+        data = _make_short_price_data()
+        features = RegimeDetector._extract_features(data)
+
+        assert features.shape[1] == 3
+
+    def test_rows_equal_n_windows(self):
+        n_days = 50
+        data = _make_short_price_data(n_days=n_days)
+        features = RegimeDetector._extract_features(data)
+
+        expected_rows = n_days - 1 - 21 + 1  # pct_drop(1) - window(21) + 1
+        assert features.shape[0] == expected_rows
+
+    def test_no_nans(self):
+        data = _make_short_price_data()
+        features = RegimeDetector._extract_features(data)
+
+        assert not np.isnan(features).any()
