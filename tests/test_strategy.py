@@ -3,6 +3,7 @@ import numpy as np
 import pytest
 
 from src.strategy.momentum import MomentumStrategy
+from src.strategy.mean_reversion import MeanReversionStrategy
 
 
 # ── Helpers ────────────────────────────────────────────────────────
@@ -254,3 +255,148 @@ class TestGetPositions:
 
         assert len(longs) == 1
         assert len(shorts) == 1
+
+
+# ── MeanReversionStrategy.__init__ ────────────────────────────────
+
+
+def _make_reverting_data(
+    n_assets: int = 4, n_days: int = 60, seed: int = 99
+) -> pd.DataFrame:
+    """Generate synthetic mean-reverting price data (Ornstein-Uhlenbeck)."""
+    np.random.seed(seed)
+    dates = pd.bdate_range("2023-01-02", periods=n_days)
+    data = {}
+    for i in range(n_assets):
+        prices = [100.0]
+        theta = 0.1  # mean reversion speed
+        mu = 100.0  # long-term mean
+        sigma = 2.0
+        for _ in range(n_days - 1):
+            dp = theta * (mu - prices[-1]) + sigma * np.random.normal()
+            prices.append(prices[-1] + dp)
+        data[f"MR_{i}"] = prices
+    return pd.DataFrame(data, index=dates)
+
+
+class TestMeanReversionInit:
+    def test_defaults(self):
+        strat = MeanReversionStrategy()
+        assert strat.z_threshold == 2.0
+        assert strat.exit_threshold == 0.5
+
+    def test_custom_params(self):
+        strat = MeanReversionStrategy(z_threshold=1.5, exit_threshold=0.3)
+        assert strat.z_threshold == 1.5
+        assert strat.exit_threshold == 0.3
+
+    def test_zero_z_threshold_raises(self):
+        with pytest.raises(ValueError, match="z_threshold must be > 0"):
+            MeanReversionStrategy(z_threshold=0.0)
+
+    def test_negative_z_threshold_raises(self):
+        with pytest.raises(ValueError, match="z_threshold must be > 0"):
+            MeanReversionStrategy(z_threshold=-1.0)
+
+    def test_negative_exit_threshold_raises(self):
+        with pytest.raises(ValueError, match="exit_threshold must be >= 0"):
+            MeanReversionStrategy(exit_threshold=-0.1)
+
+    def test_exit_ge_z_threshold_raises(self):
+        with pytest.raises(ValueError, match="exit_threshold must be < z_threshold"):
+            MeanReversionStrategy(z_threshold=2.0, exit_threshold=2.0)
+
+
+# ── MeanReversionStrategy.generate_signals ────────────────────────
+
+
+class TestMeanReversionGenerateSignals:
+    def test_returns_series(self):
+        data = _make_reverting_data(4, 60)
+        strat = MeanReversionStrategy()
+        signals = strat.generate_signals(data)
+
+        assert isinstance(signals, pd.Series)
+
+    def test_one_signal_per_asset(self):
+        n_assets = 4
+        data = _make_reverting_data(n_assets, 60)
+        strat = MeanReversionStrategy()
+        signals = strat.generate_signals(data)
+
+        assert len(signals) == n_assets
+        assert set(signals.index) == set(data.columns)
+
+    def test_empty_data_returns_empty(self):
+        strat = MeanReversionStrategy()
+        signals = strat.generate_signals(pd.DataFrame())
+
+        assert signals.empty
+
+    def test_insufficient_data_raises(self):
+        data = _make_reverting_data(4, 10)
+        strat = MeanReversionStrategy()
+
+        with pytest.raises(ValueError, match="Need at least 20 rows"):
+            strat.generate_signals(data)
+
+    def test_signals_are_neg1_0_or_1(self):
+        data = _make_reverting_data(4, 60)
+        strat = MeanReversionStrategy()
+        signals = strat.generate_signals(data)
+
+        assert set(signals.unique()).issubset({-1.0, 0.0, 1.0})
+
+    def test_oversold_generates_buy(self):
+        """A price far below its 20-day mean should trigger a buy signal."""
+        n_days = 60
+        dates = pd.bdate_range("2023-01-02", periods=n_days)
+        prices = [100.0] * (n_days - 1) + [80.0]  # big drop on last day
+        data = pd.DataFrame({"A": prices}, index=dates)
+
+        strat = MeanReversionStrategy(z_threshold=2.0)
+        signals = strat.generate_signals(data)
+
+        assert signals["A"] == 1.0
+
+    def test_overbought_generates_sell(self):
+        """A price far above its 20-day mean should trigger a sell signal."""
+        n_days = 60
+        dates = pd.bdate_range("2023-01-02", periods=n_days)
+        prices = [100.0] * (n_days - 1) + [120.0]  # big jump on last day
+        data = pd.DataFrame({"A": prices}, index=dates)
+
+        strat = MeanReversionStrategy(z_threshold=2.0)
+        signals = strat.generate_signals(data)
+
+        assert signals["A"] == -1.0
+
+    def test_near_mean_generates_neutral(self):
+        """A price near its 20-day mean should generate a neutral signal."""
+        n_days = 60
+        dates = pd.bdate_range("2023-01-02", periods=n_days)
+        prices = [100.0] * n_days  # perfectly flat
+        data = pd.DataFrame({"A": prices}, index=dates)
+
+        strat = MeanReversionStrategy(z_threshold=2.0)
+        signals = strat.generate_signals(data)
+
+        assert signals["A"] == 0.0
+
+    def test_exact_lookback_length(self):
+        """Exactly _WINDOW rows should work (last row has a valid Z-score)."""
+        data = _make_reverting_data(4, 20)
+        strat = MeanReversionStrategy()
+        signals = strat.generate_signals(data)
+
+        assert len(signals) == 4
+        assert set(signals.unique()).issubset({-1.0, 0.0, 1.0})
+
+    def test_does_not_mutate_input(self):
+        data = _make_reverting_data(4, 60)
+        original = data.copy()
+
+        strat = MeanReversionStrategy()
+        strat.generate_signals(data)
+
+        pd.testing.assert_frame_equal(data, original)
