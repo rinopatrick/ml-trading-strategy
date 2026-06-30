@@ -4,6 +4,7 @@ import pytest
 
 from src.strategy.momentum import MomentumStrategy
 from src.strategy.mean_reversion import MeanReversionStrategy
+from src.strategy.stat_arb import StatArbStrategy
 
 
 # ── Helpers ────────────────────────────────────────────────────────
@@ -400,3 +401,227 @@ class TestMeanReversionGenerateSignals:
         strat.generate_signals(data)
 
         pd.testing.assert_frame_equal(data, original)
+
+
+# ── StatArbStrategy helpers ─────────────────────────────────────────
+
+
+def _make_cointegrated_data(n_days: int = 252, seed: int = 42) -> pd.DataFrame:
+    """Generate two cointegrated price series (shared random walk + noise)."""
+    np.random.seed(seed)
+    dates = pd.bdate_range("2023-01-02", periods=n_days)
+    common = np.cumsum(np.random.normal(0, 1, n_days))
+    a = 100 + common + np.random.normal(0, 0.5, n_days)
+    b = 50 + 0.5 * common + np.random.normal(0, 0.5, n_days)
+    return pd.DataFrame({"A": a, "B": b}, index=dates)
+
+
+def _make_uncorrelated_data(n_days: int = 252, seed: int = 7) -> pd.DataFrame:
+    """Generate independent random walk price series."""
+    np.random.seed(seed)
+    dates = pd.bdate_range("2023-01-02", periods=n_days)
+    data = {}
+    for i in range(4):
+        prices = 100.0 * np.exp(np.cumsum(np.random.normal(0.0003, 0.02, n_days)))
+        data[f"IND_{i}"] = prices
+    return pd.DataFrame(data, index=dates)
+
+
+# ── StatArbStrategy.__init__ ────────────────────────────────────────
+
+
+class TestStatArbInit:
+    def test_defaults(self):
+        strat = StatArbStrategy()
+        assert strat.z_threshold == 2.0
+        assert strat.half_life_threshold == 30
+
+    def test_custom_params(self):
+        strat = StatArbStrategy(z_threshold=1.5, half_life_threshold=20)
+        assert strat.z_threshold == 1.5
+        assert strat.half_life_threshold == 20
+
+    def test_zero_z_threshold_raises(self):
+        with pytest.raises(ValueError, match="z_threshold must be > 0"):
+            StatArbStrategy(z_threshold=0.0)
+
+    def test_negative_z_threshold_raises(self):
+        with pytest.raises(ValueError, match="z_threshold must be > 0"):
+            StatArbStrategy(z_threshold=-1.0)
+
+    def test_zero_half_life_raises(self):
+        with pytest.raises(ValueError, match="half_life_threshold must be > 0"):
+            StatArbStrategy(half_life_threshold=0)
+
+    def test_negative_half_life_raises(self):
+        with pytest.raises(ValueError, match="half_life_threshold must be > 0"):
+            StatArbStrategy(half_life_threshold=-5)
+
+
+# ── StatArbStrategy.find_cointegrated_pairs ────────────────────────
+
+
+class TestFindCointegratedPairs:
+    def test_returns_list_of_tuples(self):
+        data = _make_cointegrated_data()
+        strat = StatArbStrategy(half_life_threshold=100)
+        pairs = strat.find_cointegrated_pairs(data)
+
+        assert isinstance(pairs, list)
+        for p in pairs:
+            assert len(p) == 3
+
+    def test_finds_cointegrated_pair(self):
+        data = _make_cointegrated_data()
+        strat = StatArbStrategy(half_life_threshold=100)
+        pairs = strat.find_cointegrated_pairs(data)
+
+        assert len(pairs) >= 1
+        names = {(p[0], p[1]) for p in pairs}
+        assert ("A", "B") in names
+
+    def test_pvalues_sorted_ascending(self):
+        data = _make_cointegrated_data()
+        strat = StatArbStrategy(half_life_threshold=100)
+        pairs = strat.find_cointegrated_pairs(data)
+
+        pvals = [p[2] for p in pairs]
+        assert pvals == sorted(pvals)
+
+    def test_empty_data_returns_empty(self):
+        strat = StatArbStrategy()
+        assert strat.find_cointegrated_pairs(pd.DataFrame()) == []
+
+    def test_single_column_returns_empty(self):
+        dates = pd.bdate_range("2023-01-02", periods=100)
+        data = pd.DataFrame({"A": np.random.randn(100).cumsum()}, index=dates)
+        strat = StatArbStrategy()
+        assert strat.find_cointegrated_pairs(data) == []
+
+    def test_independent_series_returns_empty(self):
+        data = _make_uncorrelated_data(n_days=252, seed=7)
+        strat = StatArbStrategy(half_life_threshold=100)
+        pairs = strat.find_cointegrated_pairs(data)
+
+        assert pairs == []
+
+    def test_half_life_filter(self):
+        """Pairs with slow mean reversion should be filtered out."""
+        data = _make_cointegrated_data()
+        strict = StatArbStrategy(half_life_threshold=1)
+        pairs = strict.find_cointegrated_pairs(data)
+
+        # With a very tight half-life filter, no pairs may pass
+        # (depends on data).  At minimum, this should not raise.
+        assert isinstance(pairs, list)
+
+
+# ── StatArbStrategy.compute_spread ─────────────────────────────────
+
+
+class TestComputeSpread:
+    def test_returns_series(self):
+        data = _make_cointegrated_data()
+        strat = StatArbStrategy()
+        spread = strat.compute_spread(("A", "B"), data)
+
+        assert isinstance(spread, pd.Series)
+
+    def test_spread_length_matches_common_index(self):
+        data = _make_cointegrated_data()
+        strat = StatArbStrategy()
+        spread = strat.compute_spread(("A", "B"), data)
+
+        assert len(spread) == len(data)
+
+    def test_spread_mean_near_zero(self):
+        """For cointegrated pair, regression residuals should center near 0."""
+        data = _make_cointegrated_data()
+        strat = StatArbStrategy()
+        spread = strat.compute_spread(("A", "B"), data)
+
+        assert spread.mean() == pytest.approx(0.0, abs=1.0)
+
+    def test_spread_has_correct_name(self):
+        data = _make_cointegrated_data()
+        strat = StatArbStrategy()
+        spread = strat.compute_spread(("A", "B"), data)
+
+        assert spread.name == "A_B_spread"
+
+
+# ── StatArbStrategy.generate_signals ───────────────────────────────
+
+
+class TestStatArbGenerateSignals:
+    def test_returns_series(self):
+        data = _make_cointegrated_data()
+        strat = StatArbStrategy()
+        spread = strat.compute_spread(("A", "B"), data)
+        signals = strat.generate_signals(spread)
+
+        assert isinstance(signals, pd.Series)
+
+    def test_signals_length_matches_spread(self):
+        data = _make_cointegrated_data()
+        strat = StatArbStrategy()
+        spread = strat.compute_spread(("A", "B"), data)
+        signals = strat.generate_signals(spread)
+
+        assert len(signals) == len(spread)
+
+    def test_empty_spread_returns_empty(self):
+        strat = StatArbStrategy()
+        signals = strat.generate_signals(pd.Series(dtype=float))
+
+        assert signals.empty
+
+    def test_signal_values_in_set(self):
+        data = _make_cointegrated_data()
+        strat = StatArbStrategy()
+        spread = strat.compute_spread(("A", "B"), data)
+        signals = strat.generate_signals(spread)
+
+        assert set(signals.unique()).issubset({-1.0, 0.0, 1.0})
+
+    def test_high_spread_generates_short(self):
+        """When spread is very high, signal should be -1 (short the spread)."""
+        dates = pd.bdate_range("2023-01-02", periods=100)
+        spread = pd.Series(
+            [0.0] * 95 + [10.0, 10.0, 10.0, 10.0, 10.0],
+            index=dates,
+        )
+        strat = StatArbStrategy(z_threshold=2.0)
+        signals = strat.generate_signals(spread)
+
+        assert signals.iloc[-1] == -1.0
+
+    def test_low_spread_generates_long(self):
+        """When spread is very low, signal should be +1 (long the spread)."""
+        dates = pd.bdate_range("2023-01-02", periods=100)
+        spread = pd.Series(
+            [0.0] * 95 + [-10.0, -10.0, -10.0, -10.0, -10.0],
+            index=dates,
+        )
+        strat = StatArbStrategy(z_threshold=2.0)
+        signals = strat.generate_signals(spread)
+
+        assert signals.iloc[-1] == 1.0
+
+    def test_near_mean_generates_neutral(self):
+        """When spread is near its mean, signal should be 0."""
+        dates = pd.bdate_range("2023-01-02", periods=100)
+        spread = pd.Series([0.0] * 100, index=dates)
+        strat = StatArbStrategy(z_threshold=2.0)
+        signals = strat.generate_signals(spread)
+
+        assert (signals == 0.0).all()
+
+    def test_constant_spread_returns_zeros(self):
+        """A constant spread has std=0, should return all zeros."""
+        dates = pd.bdate_range("2023-01-02", periods=50)
+        spread = pd.Series([5.0] * 50, index=dates)
+        strat = StatArbStrategy()
+        signals = strat.generate_signals(spread)
+
+        assert (signals == 0.0).all()
