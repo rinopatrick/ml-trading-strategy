@@ -5,6 +5,7 @@ from sklearn.linear_model import LinearRegression, LogisticRegression
 
 from src.models.walk_forward import create_walk_forward_splits, walk_forward_validate
 from src.models.xgboost_model import XGBoostModel
+from src.models.lightgbm_model import LightGBMModel
 
 
 # ── Helpers ────────────────────────────────────────────────────────
@@ -345,5 +346,60 @@ class TestXGBoostModel:
 
     def test_overrides_default_params(self):
         model = XGBoostModel(params={"subsample": 0.5})
+        assert model.model.subsample == 0.5
+        assert model.model.n_estimators == 100
+
+
+# ── LightGBMModel ─────────────────────────────────────────────────
+
+
+class TestLightGBMModel:
+    def test_init_default_params(self):
+        model = LightGBMModel()
+        assert model.model.n_estimators == 100
+        assert model.model.max_depth == 6
+        assert model.model.learning_rate == 0.1
+
+    def test_init_custom_params(self):
+        model = LightGBMModel(params={"n_estimators": 50, "max_depth": 3})
+        assert model.model.n_estimators == 50
+        assert model.model.max_depth == 3
+
+    def test_train_predict(self):
+        X, y = _make_regression_data(200)
+        model = LightGBMModel()
+        model.train(X, y)
+        preds = model.predict(X)
+
+        assert isinstance(preds, pd.Series)
+        assert len(preds) == len(y)
+        assert preds.index.equals(y.index)
+
+    def test_predict_returns_series_with_correct_index(self):
+        X, y = _make_regression_data(200)
+        model = LightGBMModel()
+        model.train(X, y)
+
+        X_test = X.iloc[:50]
+        preds = model.predict(X_test)
+
+        assert isinstance(preds, pd.Series)
+        assert len(preds) == 50
+        assert preds.index.equals(X_test.index)
+
+    def test_get_feature_importance(self):
+        X, y = _make_regression_data(200)
+        model = LightGBMModel()
+        model.train(X, y)
+        importance = model.get_feature_importance()
+
+        assert isinstance(importance, pd.Series)
+        assert len(importance) == X.shape[1]
+        assert set(importance.index) == set(X.columns)
+        assert (importance >= 0).all()
+        assert importance.is_monotonic_decreasing
+
+    def test_overrides_default_params(self):
+        model = LightGBMModel(params={"subsample": 0.5})
         assert model.model.subsample == 0.5
         assert model.model.n_estimators == 100
