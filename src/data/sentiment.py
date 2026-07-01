@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 import numpy as np
 import pandas as pd
@@ -27,7 +27,7 @@ def fetch_twitter_sentiment(symbol: str, days: int = 30) -> pd.DataFrame:
     NOTE: Placeholder implementation returning synthetic data.
     Replace with real Twitter API integration when credentials available.
     """
-    dates = pd.date_range(end=datetime.utcnow().date(), periods=days, freq="D")
+    dates = pd.date_range(end=datetime.now(timezone.utc).date(), periods=days, freq="D")
     rng = np.random.default_rng(hash(symbol) % 2**31)
     scores = rng.uniform(-0.3, 0.5, size=days)
     counts = rng.integers(50, 500, size=days)
@@ -48,7 +48,7 @@ def fetch_reddit_sentiment(symbol: str, days: int = 30) -> pd.DataFrame:
     NOTE: Placeholder implementation returning synthetic data.
     Replace with real Reddit API integration when credentials available.
     """
-    dates = pd.date_range(end=datetime.utcnow().date(), periods=days, freq="D")
+    dates = pd.date_range(end=datetime.now(timezone.utc).date(), periods=days, freq="D")
     rng = np.random.default_rng(hash(symbol) % 2**31)
     scores = rng.uniform(-0.3, 0.5, size=days)
     counts = rng.integers(20, 300, size=days)
