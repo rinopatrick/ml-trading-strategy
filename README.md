@@ -325,21 +325,13 @@ ml-trading-strategy/
 
 ---
 
-## Learning Resources
+## References
 
-### Books
 - Marcos López de Prado, "Advances in Financial Machine Learning" — The bible for ML in finance
 - Ernest Chan, "Quantitative Trading" — Practical guide to algo trading
-- Ernie Chan, "Machine Trading" — ML applications in trading
-
-### Papers
 - Jegadeesh & Titman (1993), "Returns to Buying Winners and Selling Losers" — Momentum anomaly
 - Engle & Granger (1987), "Co-integration and Error Correction" — Pairs trading foundation
 - Hamilton (1989), "A New Approach to the Economic Analysis of Nonstationary Time Series" — HMM regime detection
-
-### Courses
-- Coursera: Machine Learning for Trading
-- QuantConnect: Algorithmic Trading tutorials
 
 ---
 
